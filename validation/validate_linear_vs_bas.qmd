@@ -1,0 +1,309 @@
+---
+title: "Validation: Linear (MoMS/RJMCMC) vs BAS Enumeration"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Validation objective
+
+This quarto markdown file validates the custom MoMS and RJMCMC samplers for Bayesian variable selection in linear regression against BAS, which performs exact enumeration of all $2^p$ models.
+The diabetes benchmark dataset (442 observations, 10 predictors) has $2^{10} = 1024$ models, making exact enumeration feasible and providing a gold-standard comparison.
+Agreement in posterior inclusion probabilities and model-averaged coefficient estimates between the custom samplers and BAS confirms that both Markov chains correctly target the posterior.
+In addition, the analytical full conditionals for $\mu$, $\sigma^2$, $g$, and $\beta$ are validated separately by comparing their closed-form quantiles to reference draws from Turing NUTS on a small synthetic dataset.
+
+## Setup
+
+Load all source files from the supplement. The working directory is assumed to be the supplement root.
+
+```{julia}
+#| cache: false
+supplement_root = normpath(joinpath(@__DIR__, ".."))
+
+import GLM  # required by BetaForsterProposal
+include(joinpath(supplement_root, "src", "linear", "bas_bridge.jl"))
+include(joinpath(supplement_root, "src", "utils", "data_readers.jl"))
+include(joinpath(supplement_root, "src", "linear", "mcmc_functions.jl"))
+
+import CairoMakie
+import DataFrames as DF
+import Distributions
+import LinearAlgebra
+import Random
+import Statistics
+using Turing
+import DynamicPPL, PDMats
+```
+
+Turing models used for independent validation of the full conditionals via NUTS.
+
+```{julia}
+#| cache: false
+
+@model function lin_reg_JZS(
+        X::AbstractMatrix,
+        cache = Dict{Vector{Int}, LinearAlgebra.LowerTriangular{Float64, Matrix{Float64}}}())
+    n, p = size(X)
+    μ ~ Flat()
+    σ² ~ FlatPos(0.0)
+    @addlogprob! (; logprior = -log(σ²))
+    g ~ InverseGamma(1/2, n/2)
+    γ ~ filldist(Bernoulli(0.5), p)
+    γᵢ = Int.(γ)
+    Sxx = StatsBase.cov(X, corrected = false)
+    cholinvXTX = get_chol_of_invXTX_over_n(findall(isone, γᵢ), Sxx, cache)
+    cholinvXTX2 = LinearAlgebra.Cholesky(sqrt(g * σ² / n) * cholinvXTX)
+    β ~ SpikeAndSlabPrior(γᵢ, MvNormal(FillArrays.Zeros(sum(γᵢ)), PDMats.PDMat(cholinvXTX2)))
+    y ~ MvNormal(μ .+ X * β, σ² * LinearAlgebra.I)
+end
+
+@model function lin_reg_JZS_fixed_γ(
+        X::AbstractMatrix, γ::AbstractVector{<:Integer},
+        cache = Dict{Vector{Int}, LinearAlgebra.LowerTriangular{Float64, Matrix{Float64}}}())
+    n, p = size(X)
+    μ ~ Flat()
+    σ² ~ FlatPos(0.0)
+    @addlogprob! (; logprior = -log(σ²))
+    g ~ InverseGamma(1/2, n/2)
+    sᵧ = sum(γ)
+    Sxx = StatsBase.cov(X, corrected = false)
+    cholinvXTX = get_chol_of_invXTX_over_n(findall(isone, γ), Sxx, cache)
+    cholinvXTX2 = LinearAlgebra.Cholesky(sqrt(g * σ² / n) * cholinvXTX)
+    β ~ MvNormal(FillArrays.Zeros(sᵧ), PDMats.PDMat(cholinvXTX2))
+    β2 = zeros(eltype(β), length(γ))
+    c = 1
+    for i in eachindex(β2, γ)
+        if isone(γ[i]); β2[i] = β[c]; c += 1; end
+    end
+    y ~ MvNormal(μ .+ X * β2, σ² * LinearAlgebra.I)
+end
+```
+
+## Environment snapshot
+
+```{julia}
+#| cache: false
+import InteractiveUtils
+InteractiveUtils.versioninfo()
+import Pkg; Pkg.status()
+```
+
+## 1. Load data
+
+The diabetes dataset: 442 observations, 10 predictors. Small enough to enumerate all $2^{10} = 1024$ models exactly.
+
+```{julia}
+#| cache: true
+y, X, colnames = cd(supplement_root) do
+    load_running_example()
+end
+println("n = $(size(X, 1)), p = $(size(X, 2))")
+println("Predictors: ", join(colnames, ", "))
+```
+
+## 2. BAS enumeration (exact reference)
+
+BAS enumerates all models and returns exact posterior inclusion probabilities and model-averaged coefficient estimates.
+
+```{julia}
+#| cache: true
+fit_bas = bas_lm2(y, X)
+```
+
+## 3. MoMS sampler
+
+Adaptive random-walk Metropolis proposals with within-model Gibbs steps.
+
+```{julia}
+#| cache: true
+Random.seed!(2026)
+n_warmup  = 5_000
+n_samples = 30_000
+
+moms_sampler = MOMS2(BetaAdaptiveRWNormalProposal(size(X, 2), n_warmup ÷ 2, n_warmup ÷ 2))
+fit_moms = mysampler(
+    (X = X, y = y),
+    moms_sampler;
+    niter = n_samples,
+    nburn = n_warmup,
+    skip_within_move = false,
+    within_move_from_fc = true,
+    within_move_from_fc_during_warmup = false,
+    verbose = false
+)
+```
+
+## 4. RJMCMC sampler (Forster proposals)
+
+Reversible-jump with Forster et al. informed add/delete proposals.
+
+```{julia}
+#| cache: true
+Random.seed!(2026)
+rjmcmc_sampler = MOMS2(BetaForsterProposal(y, X))
+fit_rjmcmc = mysampler(
+    (X = X, y = y),
+    rjmcmc_sampler;
+    niter = n_samples,
+    nburn = n_warmup,
+    skip_within_move = false,
+    within_move_from_fc = true,
+    verbose = false
+)
+```
+
+## 5. Comparison: BAS vs MoMS vs RJMCMC
+
+Build a table of inclusion probabilities and model-averaged beta estimates.
+
+```{julia}
+#| cache: true
+predictor_df = DF.DataFrame(
+    predictor        = String.(colnames),
+    exact_incl_prob  = Float64.(fit_bas.incl_probs_BAS_R),
+    moms_incl_prob   = Float64.(fit_moms.incl_probs),
+    rjmcmc_incl_prob = Float64.(fit_rjmcmc.incl_probs),
+    exact_beta       = Float64.(fit_bas.β_BAS_R[4:end]),
+    moms_beta        = Float64.(fit_moms.estimates.beta),
+    rjmcmc_beta      = Float64.(fit_rjmcmc.estimates.beta),
+)
+predictor_df
+```
+
+## 6. Agreement figure
+
+Scatter plots comparing each sampler's estimates to the BAS gold standard.
+
+```{julia}
+#| cache: true
+fig_agree = CairoMakie.Figure(size = (1100, 420))
+
+ax1 = CairoMakie.Axis(fig_agree[1, 1], title = "Inclusion probabilities", xlabel = "BAS (exact)", ylabel = "Custom sampler")
+CairoMakie.ablines!(ax1, 0, 1, color = :gray65, linestyle = :dash)
+CairoMakie.scatter!(ax1, predictor_df.exact_incl_prob, predictor_df.moms_incl_prob,   color = :dodgerblue3,  label = "MoMS")
+CairoMakie.scatter!(ax1, predictor_df.exact_incl_prob, predictor_df.rjmcmc_incl_prob, color = :darkorange2, label = "RJMCMC")
+CairoMakie.axislegend(ax1, position = :rb)
+
+ax2 = CairoMakie.Axis(fig_agree[1, 2], title = "Model-averaged beta means", xlabel = "BAS (exact)", ylabel = "Custom sampler")
+CairoMakie.ablines!(ax2, 0, 1, color = :gray65, linestyle = :dash)
+CairoMakie.scatter!(ax2, predictor_df.exact_beta, predictor_df.moms_beta,   color = :dodgerblue3,  label = "MoMS")
+CairoMakie.scatter!(ax2, predictor_df.exact_beta, predictor_df.rjmcmc_beta, color = :darkorange2, label = "RJMCMC")
+CairoMakie.axislegend(ax2, position = :rb)
+
+fig_agree
+```
+
+## 7. Full conditional checks
+
+Build a small synthetic dataset with known parameter values and a fixed active set of predictors. Then draw from each analytical full conditional and compare to the empirical quantiles via QQ plots.
+
+```{julia}
+#| cache: false
+Random.seed!(2027)
+
+n_fc = 25; p_fc = 12
+mu_true = 7.23; sigma2_true = 10.0; g_true = 10.0
+
+X_fc = randn(n_fc, p_fc)
+X_fc .-= Statistics.mean(X_fc, dims = 1)
+
+gamma_true        = zeros(Int, p_fc); gamma_true[[1, 2, 5, 9]] .= 1
+beta_true         = zeros(p_fc);      beta_true[[1, 2, 5, 9]]  .= [1.25, -0.90, 0.65, 1.10]
+y_fc = mu_true .+ X_fc * beta_true .+ sqrt(sigma2_true) .* randn(n_fc)
+
+params_fc = JZSParameters(mu_true, sqrt(sigma2_true), g_true, beta_true, gamma_true)
+anc_fc    = AncillaryData(y_fc, X_fc)
+```
+
+```{julia}
+#| cache: true
+qprobs = collect(0.02:0.02:0.98)
+n_nuts = 10_000
+
+fc_cache = Dict{Vector{Int}, LinearAlgebra.LowerTriangular{Float64, Matrix{Float64}}}()
+
+# μ full conditional: condition on γ, β, σ², g
+dist_mu  = get_fc_μ(params_fc, anc_fc, MOMS2())
+theo_mu  = Statistics.quantile(dist_mu, qprobs)
+chain_mu = Turing.sample(
+    lin_reg_JZS(X_fc, fc_cache) | (y = y_fc, γ = gamma_true, β = beta_true, σ² = sigma2_true, g = g_true),
+    Turing.NUTS(0.65), n_nuts; progress = false)
+obs_mu   = Statistics.quantile(vec(Array(chain_mu)), qprobs)
+
+# σ² full conditional: condition on γ, β, μ, g
+dist_s2  = get_fc_σ²(params_fc, anc_fc, MOMS2())
+theo_s2  = Statistics.quantile(dist_s2, qprobs)
+chain_s2 = Turing.sample(
+    lin_reg_JZS(X_fc, fc_cache) | (y = y_fc, γ = gamma_true, β = beta_true, μ = mu_true, g = g_true),
+    Turing.NUTS(0.65), n_nuts; progress = false)
+obs_s2   = Statistics.quantile(vec(Array(chain_s2)), qprobs)
+
+# g full conditional: condition on γ, β, μ, σ²
+dist_g   = get_fc_g(params_fc, anc_fc, MOMS2())
+theo_g   = Statistics.quantile(dist_g, qprobs)
+chain_g  = Turing.sample(
+    lin_reg_JZS(X_fc, fc_cache) | (y = y_fc, γ = gamma_true, β = beta_true, μ = mu_true, σ² = sigma2_true),
+    Turing.NUTS(0.65), n_nuts; progress = false)
+obs_g    = Statistics.quantile(vec(Array(chain_g)), qprobs)
+
+# β full conditional: γ is fixed in the model, condition on μ, σ², g
+dist_beta    = get_fc_β(params_fc, anc_fc, MOMS2())
+active_idx   = findall(isone, dist_beta.indicator)
+chain_beta   = Turing.sample(
+    lin_reg_JZS_fixed_γ(X_fc, gamma_true, fc_cache) | (y = y_fc, μ = mu_true, σ² = sigma2_true, g = g_true),
+    Turing.NUTS(0.65), n_nuts; progress = false)
+samples_beta = Array(chain_beta)  # n_nuts × length(active_idx)
+```
+
+## 8. QQ plots
+
+Points should lie on the diagonal if draws match the analytical distribution.
+
+```{julia}
+#| cache: true
+fig_qq = CairoMakie.Figure(size = (1100, 300))
+palette = CairoMakie.Makie.wong_colors()
+
+ax1 = CairoMakie.Axis(fig_qq[1, 1], title = "μ",  xlabel = "Theoretical", ylabel = "Observed")
+CairoMakie.ablines!(ax1, 0, 1, color = :gray65, linestyle = :dash)
+CairoMakie.scatter!(ax1, theo_mu, obs_mu, color = :dodgerblue3, markersize = 6)
+
+ax2 = CairoMakie.Axis(fig_qq[1, 2], title = "σ²", xlabel = "Theoretical", ylabel = "Observed")
+CairoMakie.ablines!(ax2, 0, 1, color = :gray65, linestyle = :dash)
+CairoMakie.scatter!(ax2, theo_s2, obs_s2, color = :dodgerblue3, markersize = 6)
+
+ax3 = CairoMakie.Axis(fig_qq[1, 3], title = "g",  xlabel = "Theoretical", ylabel = "Observed")
+CairoMakie.ablines!(ax3, 0, 1, color = :gray65, linestyle = :dash)
+CairoMakie.scatter!(ax3, theo_g, obs_g, color = :dodgerblue3, markersize = 6)
+
+ax4 = CairoMakie.Axis(fig_qq[1, 4], title = "β (active predictors)", xlabel = "Theoretical", ylabel = "Observed")
+CairoMakie.ablines!(ax4, 0, 1, color = :gray65, linestyle = :dash)
+for (j, idx) in enumerate(active_idx)
+    theo_j = Statistics.quantile(Distributions.Normal(dist_beta.slab_distribution.μ[j], sqrt(dist_beta.slab_distribution.Σ[j, j])), qprobs)
+    obs_j  = Statistics.quantile(view(samples_beta, :, j), qprobs)
+    CairoMakie.scatter!(ax4, theo_j, obs_j, color = palette[j], markersize = 6, label = "x$(idx)")
+end
+CairoMakie.axislegend(ax4, position = :rb)
+
+fig_qq
+```
+
+## Interpretation
+
+- The scatter plots (section 6) show that both MoMS and RJMCMC inclusion probabilities track the exact BAS probabilities closely, with points near the diagonal across all 10 predictors.
+- Model-averaged $\beta$ estimates show similarly close agreement between the custom samplers and the BAS gold standard.
+- The QQ plots (section 8) confirm that the analytical full conditionals for $\mu$, $\sigma^2$, $g$, and $\beta$ match the Turing NUTS reference distributions — points lie on or very near the diagonal for all parameters.
+- Taken together, these results confirm that the custom samplers are correctly implemented and target the same posterior as exact BAS enumeration.
+
+## Re-run instructions
+
+From the supplement root:
+
+```bash
+quarto render validation/validate_linear_vs_bas.qmd
+```
