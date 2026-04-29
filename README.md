@@ -1,6 +1,6 @@
 # Reversible-Jump-With-No-Regrets Supplement
 
-Supplement to the manuscript ``Reversible Jump MCMC With No Regrets: Bayesian Variable Selection Using Mixtures of Mutually Singular Distributions''.
+Supplement to the manuscript "Reversible Jump MCMC With No Regrets: Bayesian Variable Selection Using Mixtures of Mutually Singular Distributions".
 
 This repository contains the analysis scripts used to produce the results in the main paper.
 
