@@ -13,7 +13,7 @@ function shrinkage_plot(alpha_mean_full, alpha_mean_moms, linkaxes::Bool = true)
     w = 650
     fig = Makie.Figure(size = (2w, w), fontsize = 22)
     for dim_idx in axes(alpha_mean_moms, 2)
-        ax = Makie.Axis(fig[1, dim_idx], title = "Dimension $(dim_idx)", xlabel = dim_idx == 2 ? "Samples" : "", ylabel = isone(dim_idx) ? "Posterior mean" : "")
+        ax = Makie.Axis(fig[1, dim_idx], title = "Dimension $(dim_idx)", xlabel = dim_idx == min(2, n_dims) ? "Item" : "", ylabel = isone(dim_idx) ? "Posterior mean" : "")
         for item_idx in axes(alpha_mean_moms, 1)
             p1 = Makie.Point2(item_idx, alpha_mean_full[item_idx, dim_idx])
             p2 = Makie.Point2(item_idx, alpha_mean_moms[item_idx, dim_idx])

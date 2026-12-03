@@ -1,5 +1,4 @@
 import PrettyTables
-import MCMCDiagnosticTools
 import StatsBase
 import Printf
 
@@ -70,12 +69,25 @@ function _combined_table_rows(colnames, fit_bas, fit_moms, fit_rjmcmc)
     return rows
 end
 
+function indicator_ess(x)
+    n01 = n10 = 0
+    for i in 2:length(x)
+        n01 += x[i-1] == 0 && x[i] == 1
+        n10 += x[i-1] == 1 && x[i] == 0
+    end
+    n1 = sum(@view x[1:end-1])
+    n0 = length(x) - 1 - n1
+    (n0 == 0 || n1 == 0) && return NaN
+    switching = n01 / n0 + n10 / n1
+    return length(x) * switching / (2 - switching)
+end
+
 function _gamma_ess_rows(colnames, fit_moms, fit_rjmcmc, n_samples::Int, n_warmup::Int, moms_runtime::Real, rjmcmc_runtime::Real)
     fits = (fit_moms, fit_rjmcmc)
     ess_mat = mapreduce(hcat, fits) do fit
-        stack(MCMCDiagnosticTools.ess, eachcol(dropdims(fit.samples.gamma, dims = 3)))
+        map(indicator_ess, eachcol(dropdims(fit.samples.gamma, dims = 3)))
     end
-    ess_iter_mat = ess_mat ./ (n_samples - n_warmup)
+    ess_iter_mat = ess_mat ./ n_samples
     ess_sec_mat = ess_mat * LinearAlgebra.Diagonal(1.0 ./ [moms_runtime, rjmcmc_runtime])
 
     rows = Matrix{Any}(undef, length(colnames), 6)
@@ -93,7 +105,11 @@ function _gamma_ess_rows(colnames, fit_moms, fit_rjmcmc, n_samples::Int, n_warmu
 end
 
 function _write_latex_table(path::AbstractString, data; column_labels)
+    comments = isfile(path) ? open(path) do io
+        collect(Iterators.takewhile(line -> startswith(line, "%"), eachline(io)))
+    end : String[]
     open(path, "w") do io
+        foreach(line -> println(io, line), comments)
         PrettyTables.pretty_table(
             io,
             data;
@@ -109,6 +125,8 @@ function _write_latex_table(path::AbstractString, data; column_labels)
             ),
             style = PrettyTables.LatexTableStyle(
                 first_line_column_label = PrettyTables._LATEX__DEFAULT,
+                first_line_merged_column_label = PrettyTables._LATEX__DEFAULT,
+                column_label = PrettyTables._LATEX__DEFAULT,
             ),
         )
     end
@@ -116,9 +134,10 @@ end
 
 function write_combined_table(colnames, fit_bas, fit_moms, fit_rjmcmc; output_path::AbstractString)
     data = _combined_table_rows(colnames, fit_bas, fit_moms, fit_rjmcmc)
+    methods = [PrettyTables.latex_cell"{Exact}"; PrettyTables.latex_cell"{RJMCMC}"; PrettyTables.latex_cell"{MoMS}"]
     headers = [
-        [""; PrettyTables.MultiColumn(3, PrettyTables.latex_cell"$p(\\indicator = 1\\mid \\bm{y}, \\bm{X})$"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(3, PrettyTables.latex_cell"$\\mathbb{E}(\\predictors \\mid \\bm{y},\\bm{X})$"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(3, PrettyTables.latex_cell"$\\text{SD}(\\predictors \\mid \\bm{y},\\bm{X})$")],
-        [""; "Exact"; "RJMCMC"; "MoMS"; ""; "Exact"; "RJMCMC"; "MoMS"; ""; "Exact"; "RJMCMC"; "MoMS"],
+        [""; PrettyTables.MultiColumn(3, PrettyTables.latex_cell"\textbf{$p(\indicator = 1\mid \bm{y}, \bm{X})$}"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(3, PrettyTables.latex_cell"$\mathbb{E}(\predictors \mid \bm{y},\bm{X})$"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(3, PrettyTables.latex_cell"$\text{SD}(\predictors \mid \bm{y},\bm{X})$")],
+        [""; methods; ""; methods; ""; methods],
     ]
     _write_latex_table(output_path, data; column_labels = headers)
 end
@@ -126,8 +145,56 @@ end
 function write_indicator_ess_table(colnames, fit_moms, fit_rjmcmc; n_samples::Int, n_warmup::Int, moms_runtime::Real, rjmcmc_runtime::Real, output_path::AbstractString)
     data = _gamma_ess_rows(colnames, fit_moms, fit_rjmcmc, n_samples, n_warmup, moms_runtime, rjmcmc_runtime)
     headers = [
-        [PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, "ESS / iter"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, "ESS / second")],
-        [PrettyTables.latex_cell"$\\predictor$"; "MoMS"; "RJMCMC"; ""; "MoMS"; "RJMCMC"],
+        [PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, PrettyTables.latex_cell"{ESS / iter}"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, PrettyTables.latex_cell"{ESS / second}")],
+        [PrettyTables.latex_cell"$\predictor$"; PrettyTables.latex_cell"{MoMS}"; PrettyTables.latex_cell"{RJMCMC}"; ""; PrettyTables.latex_cell"{MoMS}"; PrettyTables.latex_cell"{RJMCMC}"],
     ]
     _write_latex_table(output_path, data; column_labels = headers)
+end
+
+
+function inclusion_errors(fit, exact)
+    gamma = only(eachslice(fit.samples.gamma; dims=3))
+    counts = zeros(Int, length(exact))
+    return map(axes(gamma, 1)) do i
+        counts .+= view(gamma, i, :)
+        maximum(j -> abs(counts[j] / i - exact[j]), eachindex(exact))
+    end
+end
+
+function write_convergence_table(path, times, errors, runtimes)
+    hits = map(e -> findfirst(<=(0.01), e), errors)
+    hit_iters = map(h -> isnothing(h) ? "unreached" : _format_int_with_commas(h), hits)
+    hit_secs = map((t, h) -> isnothing(h) ? "unreached" : Printf.@sprintf("%.3f", t[h]), times, hits)
+    final = map(e -> Printf.@sprintf("%.5f", last(e)), errors)
+    iters = map(t -> _format_int_with_commas(length(t)), times)
+    secs = map(t -> Printf.@sprintf("%.2f", t), runtimes)
+    rows = [
+        "Retained iterations / runtime (s)" iters[1] iters[2] "" secs[1] secs[2];
+        PrettyTables.latex_cell"First error $\leq 0.01$" hit_iters[1] hit_iters[2] "" hit_secs[1] hit_secs[2];
+        "Final error" final[1] final[2] "" final[1] final[2]
+    ]
+    headers = [
+        [PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, "Across iterations"); PrettyTables.EmptyCells(1); PrettyTables.MultiColumn(2, "Across time (s)")],
+        [""; "{MoMS}"; "{RJMCMC}"; ""; "{MoMS}"; "{RJMCMC}"] .|> PrettyTables.LatexCell,
+    ]
+    _write_latex_table(path, rows; column_labels = headers)
+end
+
+function save_inclusion_error_figure(path, times_moms, errors_moms, times_rjmcmc, errors_rjmcmc)
+    # Omit the first 50 retained iterations from the display only.
+    n = length(times_moms)
+    idx = unique(round.(Int, exp10.(range(log10(51), log10(n), length=min(n - 50, 2000)))))
+    fig = CairoMakie.Figure(size = (900, 380))
+    axes = [CairoMakie.Axis(fig[1, i], xscale = log10, yscale = log10, xlabel = label)
+            for (i, label) in enumerate(("Post-warmup iterations", "Elapsed time including warmup (seconds)"))]
+    axes[1].ylabel = "Maximum absolute inclusion-probability error"
+    CairoMakie.linkyaxes!(axes...)
+    CairoMakie.hideydecorations!(axes[2]; grid = false)
+    for (i, ax) in enumerate(axes)
+        CairoMakie.lines!(ax, i == 1 ? idx : times_moms[idx], errors_moms[idx], color = :dodgerblue3, label = "MoMS")
+        CairoMakie.lines!(ax, i == 1 ? idx : times_rjmcmc[idx], errors_rjmcmc[idx], color = :darkorange2, label = "RJMCMC")
+        CairoMakie.hlines!(ax, [0.01], color = :gray45, linestyle = :dash)
+    end
+    CairoMakie.axislegend(axes[2], position = :rt)
+    CairoMakie.save(path, fig)
 end

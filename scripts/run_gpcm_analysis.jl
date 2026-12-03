@@ -1,20 +1,21 @@
+using StableRNGs: StableRNG
 # GPCM analysis used in the supplement.
 # Supports optional flags:
 #   --quick-sim    run quick_simulation_supplement()
 #   --force        force reruns instead of loading cached results
 
+include(joinpath(@__DIR__, "..", "src", "utils", "output_paths.jl"))
 include(joinpath(@__DIR__, "..", "src", "gpcm", "mcmc_functions.jl"))
 include(joinpath(@__DIR__, "..", "src", "gpcm", "output_functions.jl"))
 
 supplement_root = normpath(joinpath(@__DIR__, ".."))
-cache_root = joinpath(supplement_root, "cache")
+cache_root = joinpath(supplement_root, "cache", "stable_julia$(VERSION)")
 
 function quick_simulation_supplement(; results_root = joinpath(cache_root, "gpcm", "simulation"), force::Bool = false)
 	CairoMakie.activate!()
-	Random.seed!(1234)
 
 	n_obs, n_items, n_cats, n_dims = 200, 15, 5, 3
-	X, parameters = simulate_gpcm(n_obs, n_items, n_cats, n_dims, [4.0, 3.0, 2.0])
+	X, parameters = simulate_gpcm(n_obs, n_items, n_cats, n_dims, [4.0, 3.0, 2.0]; rng = StableRNG(1234))
 
 	fitted_models_dir = joinpath(results_root, "fitted_models")
 	figures_dir = joinpath(results_root, "figures")
@@ -36,7 +37,7 @@ function quick_simulation_supplement(; results_root = joinpath(cache_root, "gpcm
 
 	if force || !isfile(fullmodel_result_path)
 		log_message("[Simulation] Sampling full model (custom MCMC)")
-		chn_full = gpcm_mcmc(X, n_cats, n_dims; n_samples = n_samples, n_warmup = n_warmup, variable_selection = false, verbose = true)
+		chn_full = gpcm_mcmc(X, n_cats, n_dims; rng = StableRNG(1235), n_samples = n_samples, n_warmup = n_warmup, variable_selection = false, verbose = true)
 		JLD2.jldsave(fullmodel_result_path, true; chn_full = chn_full)
 	else
 		log_message("[Simulation] Loading full model from disk")
@@ -45,7 +46,7 @@ function quick_simulation_supplement(; results_root = joinpath(cache_root, "gpcm
 
 	if force || !isfile(momsmodel_result_path)
 		log_message("[Simulation] Sampling MOMS model (custom MCMC)")
-		chn_moms = gpcm_mcmc(X, n_cats, n_dims; n_samples = n_samples, n_warmup = n_warmup, variable_selection = true, verbose = true)
+		chn_moms = gpcm_mcmc(X, n_cats, n_dims; rng = StableRNG(1236), n_samples = n_samples, n_warmup = n_warmup, variable_selection = true, verbose = true)
 		JLD2.jldsave(momsmodel_result_path, true; chn_moms = chn_moms)
 	else
 		log_message("[Simulation] Loading MOMS model from disk")
@@ -82,21 +83,21 @@ function quick_simulation_supplement(; results_root = joinpath(cache_root, "gpcm
 		(make_figfilename(figures_dir, datasetname, "full_model_validation"), fig_full_validation),
 		(make_figfilename(figures_dir, datasetname, "moms_model_validation"), fig_moms_validation),
 	)
-	save_figures(file_name_methods)
+	save_figures(file_name_methods; overwrite = force)
 
-	write_estimates_table(chn_full, results_root, datasetname, "full")
-	write_estimates_table(chn_moms, results_root, datasetname, "moms")
+	tables_dir = mkpath(manuscript_output_dir("tables", results_root))
+	write_estimates_table(chn_full, tables_dir, datasetname, "full")
+	write_estimates_table(chn_moms, tables_dir, datasetname, "moms")
 
 	return nothing
 end
 
-function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "gpcm", "healthcare"), force::Bool = false)
+function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "gpcm", "healthcare_400k"), force::Bool = false)
 	CairoMakie.activate!()
-	Random.seed!(5678)
 
 	fitted_models_dir = joinpath(results_root, "fitted_models")
 	figures_dir = joinpath(results_root, "figures")
-	supplement_figures_dir = joinpath(supplement_root, "figures")
+	supplement_figures_dir = manuscript_output_dir("figures")
 	!isdir(results_root) && mkpath(results_root)
 	!isdir(fitted_models_dir) && mkpath(fitted_models_dir)
 	!isdir(figures_dir) && mkpath(figures_dir)
@@ -116,15 +117,15 @@ function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "g
 	fullmodel_result_path = make_objfilename(fitted_models_dir, datasetname, "fullmodel_result.jld2")
 	momsmodel_result_path = make_objfilename(fitted_models_dir, datasetname, "momsmodel_result.jld2")
 
-	n_samples = 200_000
+	n_samples = 400_000
 	n_warmup = 20_000
 
 	if force || !isfile(initial_values_result_path)
 		log_message("[Healthcare] Computing initial values")
 		ell_pi = LogTargetDensityMGPCMManGrad(dataset, M, Q)
 		fullmodel = gpcm_test_custom_rrule(ell_pi)
-		map_estimate = maximum_a_posteriori(fullmodel; adtype = AutoMooncake(; config = nothing))
-		init_theta = map_estimate.values.array
+		map_estimate = maximum_a_posteriori(StableRNG(5678), fullmodel; adtype = AutoMooncake(; config = nothing))
+		init_theta = gpcm_map_parameters(map_estimate, ell_pi)
 		JLD2.jldsave(initial_values_result_path, true; init_θ = init_theta)
 	else
 		log_message("[Healthcare] Loading initial values from disk")
@@ -134,7 +135,7 @@ function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "g
 
 	if force || !isfile(fullmodel_result_path)
 		log_message("[Healthcare] Sampling full model (custom MCMC)")
-		chn_full = gpcm_mcmc(dataset, M, Q; n_samples = n_samples, n_warmup = n_warmup, variable_selection = false, verbose = true, init = GPCMState(ell_pi, init_theta))
+		chn_full = gpcm_mcmc(dataset, M, Q; rng = StableRNG(5679), n_samples = n_samples, n_warmup = n_warmup, variable_selection = false, verbose = true, init = GPCMState(ell_pi, init_theta))
 		JLD2.jldsave(fullmodel_result_path, true; chn_full = chn_full)
 	else
 		log_message("[Healthcare] Loading full model from disk")
@@ -143,7 +144,7 @@ function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "g
 
 	if force || !isfile(momsmodel_result_path)
 		log_message("[Healthcare] Sampling MOMS model (custom MCMC)")
-		chn_moms = gpcm_mcmc(dataset, M, Q; n_samples = n_samples, n_warmup = n_warmup, variable_selection = true, verbose = true, init = GPCMState(ell_pi, init_theta))
+		chn_moms = gpcm_mcmc(dataset, M, Q; rng = StableRNG(5680), n_samples = n_samples, n_warmup = n_warmup, variable_selection = true, verbose = true, init = GPCMState(ell_pi, init_theta))
 		JLD2.jldsave(momsmodel_result_path, true; chn_moms = chn_moms)
 	else
 		log_message("[Healthcare] Loading MOMS model from disk")
@@ -175,7 +176,7 @@ function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "g
 		(make_figfilename(figures_dir, datasetname, "mpm"), fig_mpm),
 		(make_figfilename(figures_dir, datasetname, "factor_structure"), fig_factor_structure),
 	)
-	save_figures(file_name_methods)
+	save_figures(file_name_methods; overwrite = force)
 
 	# Also write the manuscript-facing figures directly to supplement figures/
 	supplement_file_name_methods = (
@@ -184,10 +185,11 @@ function healthcare_analysis_supplement(; results_root = joinpath(cache_root, "g
 		(make_figfilename(supplement_figures_dir, datasetname, "mpm"), fig_mpm),
 		(make_figfilename(supplement_figures_dir, datasetname, "factor_structure"), fig_factor_structure),
 	)
-	save_figures(supplement_file_name_methods)
+	save_figures(supplement_file_name_methods; overwrite = true)
 
-	write_estimates_table(chn_full, results_root, datasetname, "full")
-	write_estimates_table(chn_moms, results_root, datasetname, "moms")
+	tables_dir = mkpath(manuscript_output_dir("tables", results_root))
+	write_estimates_table(chn_full, tables_dir, datasetname, "full")
+	write_estimates_table(chn_moms, tables_dir, datasetname, "moms")
 
 	return nothing
 end

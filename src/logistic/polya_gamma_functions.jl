@@ -134,11 +134,11 @@ with named parameters.
 function sample_logreg(y, X, Z_idx_list::Vector{Vector{Int}},
         σ_r_prior::Union{Nothing, Distributions.UnivariateDistribution, Distributions.Product} = nothing;
         no_samples = 50_000, variable_selection::Bool = false, use_augmented_likelihood::Bool = true,
-        verbose::Bool = true)
+        verbose::Bool = true, rng = Random.default_rng())
 
     Z_no_params = map(length ∘ unique, Z_idx_list)
     start_time_pg = time()
-    samples_self_PG_rf_vs = mysamplerPG(y, X, Z_idx_list, no_samples, variable_selection, σ_r_prior; use_augmented_likelihood, verbose)
+    samples_self_PG_rf_vs = mysamplerPG(y, X, Z_idx_list, no_samples, variable_selection, σ_r_prior; use_augmented_likelihood, verbose, rng)
     stop_time_pg = time()
     param_names_random = Vector{String}(undef, sum(Z_no_params))
     for j in eachindex(Z_no_params)
@@ -186,7 +186,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
         variable_selection::Bool = false,
         σ_r_prior::Union{Nothing, Distributions.UnivariateDistribution, Distributions.Product} = nothing;
         use_augmented_likelihood::Bool = true,
-        verbose::Bool = true)
+        verbose::Bool = true, rng = Random.default_rng())
 
     n, p = size(X)
 
@@ -264,11 +264,11 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
     Zs = SparseArrays.sparse(Z)
     Zs_temp = copy(Zs)
 
-    Random.randn!(β)
+    Random.randn!(rng, β)
     uhelper_ptot = similar(β, ptot)
     uhelper_n = similar(β, n)
 
-    σ_z = abs.(randn(pᵣ)) .+ 0.1
+    σ_z = abs.(randn(rng, pᵣ)) .+ 0.1
     σ_z_vec = Vector{Float64}(undef, sum(Z_no_params))
 
 
@@ -387,8 +387,8 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
         end
 
         # Step 2: sample Pólya-Gamma augmentation variables ω_i ~ PG(1, logit_i)
-        Threads.@threads for i in eachindex(ω, logits)
-            ω[i] = rand(PolyaGammaHybridSamplers.PolyaGammaHybridSampler(1, logits[i]))
+        for i in eachindex(ω, logits)
+            ω[i] = rand(rng, PolyaGammaHybridSamplers.PolyaGammaHybridSampler(1, logits[i]))
         end
 
         # Step 2b: compute weighted diagonal norms for variable selection (only needed for augmented likelihood)
@@ -534,11 +534,11 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
             # Allocation-free sampling from N(m_ω, V_ω) using the identity:
             #   β = V_ω * (XZ' sqrt(Ω) u + sqrt(prior_β_Ω2) v + XZTκ + prior_β_p2)
             # where u ~ N(0, I_n), v ~ N(0, I_ptot)
-            Random.randn!(uhelper_n)
+            Random.randn!(rng, uhelper_n)
             lmul!(sqrt(Ω), uhelper_n)
             mul!(uhelper_ptot, XZ', uhelper_n)
             for i in eachindex(uhelper_ptot)
-                uhelper_ptot[i] += sqrt(prior_β_Ω2[i, i]) * randn()
+                uhelper_ptot[i] += sqrt(prior_β_Ω2[i, i]) * randn(rng)
             end
             uhelper_ptot .+= XZTκ .+ prior_β_p2
             mul!(β, inv_M, uhelper_ptot)
@@ -564,7 +564,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
             copyto!(m_ωγ, @view(m_ω[i11]))
             mul!(m_ωγ, tmp, @view(m_ω[i22]), -1.0, 1.0)
 
-            Distributions.rand!(MvNormal(m_ωγ, Symmetric(V_ωγ)), view(β, i11))
+            Distributions.rand!(rng, MvNormal(m_ωγ, Symmetric(V_ωγ)), view(β, i11))
 
             # Recompute logits before variable selection moves so log_likelihood_ratio_func
             # sees the current β values (logits was overwritten by Step 1 with the *previous* β).
@@ -574,7 +574,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
 
                 if iszero(β_f[i])
 
-                    proposal = randn() * proposal_sd[i]
+                    proposal = randn(rng) * proposal_sd[i]
                     log_like_ratio = log_likelihood_ratio_func(proposal, 0, i)
 
                     log_prior_ratio    = log_slab_prior_func(β_f[i]) - 0
@@ -583,7 +583,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
                     log_alpha_gamma_flip = log_like_ratio + log_prior_ratio + log_proposal_ratio
                     alpha_gamma_flip = exp(log_alpha_gamma_flip)
 
-                    if rand() < alpha_gamma_flip
+                    if rand(rng) < alpha_gamma_flip
                         β_f[i] = proposal
                         if use_augmented_likelihood
                             # update logits incrementally: logits += proposal * XZ[:,i]
@@ -603,7 +603,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
 
                     alpha_gamma_flip = exp(log_alpha_gamma_flip)
 
-                    if rand() < alpha_gamma_flip
+                    if rand(rng) < alpha_gamma_flip
                         if use_augmented_likelihood
                             # update logits incrementally: logits -= old_β * XZ[:,i]
                             old_val = β_f[i]
@@ -628,17 +628,17 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
                 aₙ = a₀[i] + n_r_i / 2
                 bₙ = b₀[i] + ss_i / 2
                 D_σ² = InverseGamma(aₙ, bₙ)
-                σ_z[i] = sqrt(rand(D_σ²))
+                σ_z[i] = sqrt(rand(rng, D_σ²))
             elseif σ_r_is_half_cauchy[i]
                 # Gelman (2006) auxiliary variable Gibbs sampler for half-Cauchy(0, A)
                 # σ² | β_r, λ ~ IG(n_r/2 + 1/2, ss/2 + 1/λ)
-                σ_z[i] = sqrt(rand(InverseGamma(n_r_i / 2 + 0.5, ss_i / 2 + 1 / λ_aux[i])))
+                σ_z[i] = sqrt(rand(rng, InverseGamma(n_r_i / 2 + 0.5, ss_i / 2 + 1 / λ_aux[i])))
                 # λ | σ² ~ IG(1, 1/σ² + 1/A²)
-                λ_aux[i] = rand(InverseGamma(1.0, 1 / σ_z[i]^2 + 1 / σ_r_cauchy_A²[i]))
+                λ_aux[i] = rand(rng, InverseGamma(1.0, 1 / σ_z[i]^2 + 1 / σ_r_cauchy_A²[i]))
             else
                 # adaptive Metropolis-Hastings on log(σ)
                 log_σ_curr = log(σ_z[i])
-                log_σ_prop = log_σ_curr + σ_r_log_proposal_sd[i] * randn()
+                log_σ_prop = log_σ_curr + σ_r_log_proposal_sd[i] * randn(rng)
                 σ_prop = exp(log_σ_prop)
 
                 # log full conditional: log p(β_r | σ) + log p(σ) + log-Jacobian
@@ -646,7 +646,7 @@ function mysamplerPG(y, X, Z_idx_list::Vector{Vector{Int}}, nsamples,
                 log_fc_curr = -n_r_i * log_σ_curr - ss_i / (2 * abs2(σ_z[i])) + logpdf(σ_r_priors[i], σ_z[i]) + log_σ_curr
                 log_fc_prop = -n_r_i * log_σ_prop - ss_i / (2 * abs2(σ_prop))  + logpdf(σ_r_priors[i], σ_prop) + log_σ_prop
 
-                if log(rand()) < log_fc_prop - log_fc_curr
+                if log(rand(rng)) < log_fc_prop - log_fc_curr
                     σ_z[i] = σ_prop
                     σ_r_accepted[i] += 1
                 end

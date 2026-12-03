@@ -64,24 +64,35 @@ function update_exp_b_row!(state::GPCMState, k::Int)
     return nothing
 end
 
+function gpcm_map_parameters(result, target)
+    if !hasproperty(result, :params)  # Older Turing ModeResult uses a flat NamedArray.
+        return result.values.array
+    end
+    p = result.params
+    β, θ, offdiag, diag = p[@varname(β)], p[@varname(θ)], p[@varname(α_offdiag)], p[@varname(α_diag)]
+    @assert size(β) == (target.K, target.M - 1) && size(θ) == (target.N, target.Q)
+    @assert length(offdiag) == target.E_offdiag && length(diag) == target.Q && all(>(0), diag)
+    return vcat(vec(β), vec(θ), offdiag, diag)
+end
+
 """
     GPCMState(ℓπ::LogTargetDensityMGPCMManGrad, map_estimate)
 
 Construct a GPCMState from a MAP estimate and log-density struct.
 
-The parameters are extracted from the flattened parameter vector in `map_estimate.values.array`
+The parameters are extracted from the flattened parameter vector in the supplied vector or named MAP parameter blocks
 following the order: β, θ, α_offdiag, α_diag.
 
 # Arguments
 - `ℓπ::LogTargetDensityMGPCMManGrad`: Log-density struct containing dimensions (N, K, M, Q)
-- `map_estimate`: MAP estimate object with `.values.array` containing the flattened parameters
+- `map_estimate`: MAP result or flattened parameter vector
 
 # Returns
 - `GPCMState`: Initialized state with computed `b` (from β) and `α` (from diagonal/off-diagonal elements)
 """
 function GPCMState(ℓπ::LogTargetDensityMGPCMManGrad, map_estimate)
     θ_init = if map_estimate isa Turing.Optimisation.ModeResult
-        map_estimate.values.array
+        gpcm_map_parameters(map_estimate, ℓπ)
     else
         map_estimate
     end
@@ -266,7 +277,7 @@ end
 """
 function sample_β!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     πα_diag_a::Float64, πα_diag_b::Float64, iter::Int,
-    config::GPCMMCMCConfig) where {T<:LogTargetDensityMGPCMManGrad}
+    config::GPCMMCMCConfig, rng = Random.default_rng()) where {T<:LogTargetDensityMGPCMManGrad}
     K, Mm1 = size(state.β)
     M = size(state.b, 2)
 
@@ -277,7 +288,7 @@ function sample_β!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     for k in 1:K, m in 1:Mm1
         # Propose new value
         β_old = state.β[k, m]
-        β_new = β_old + randn() * mh_state.σ_β[k, m]
+        β_new = β_old + randn(rng) * mh_state.σ_β[k, m]
 
         # Save old b row and exp_b row (only row k changes when β[k,m] changes)
         copyto!(b_row_old, view(state.b, k, :))
@@ -292,7 +303,7 @@ function sample_β!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
         log_α = logjoint_ratio_β(ℓπ, state, k, m, β_old, β_new, b_row_old, exp_b_row_old)
 
         # Accept or reject
-        if log(rand()) < log_α
+        if log(rand(rng)) < log_α
             mh_state.n_accept_β[k, m] += 1
             # state already updated with new values
         else
@@ -315,19 +326,19 @@ end
 """
 function sample_θ!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     πα_diag_a::Float64, πα_diag_b::Float64, iter::Int,
-    config::GPCMMCMCConfig) where {T<:LogTargetDensityMGPCMManGrad}
+    config::GPCMMCMCConfig, rng = Random.default_rng()) where {T<:LogTargetDensityMGPCMManGrad}
     N, Q = size(state.θ)
 
     for n in 1:N, q in 1:Q
         # Propose new value
         θ_old = state.θ[n, q]
-        θ_new = θ_old + randn() * mh_state.σ_θ[n, q]
+        θ_new = θ_old + randn(rng) * mh_state.σ_θ[n, q]
 
         # Compute acceptance ratio using efficient function
         log_α = logjoint_ratio_θ(ℓπ, state, n, q, θ_old, θ_new)
 
         # Accept or reject
-        if log(rand()) < log_α
+        if log(rand(rng)) < log_α
             state.θ[n, q] = θ_new
             mh_state.n_accept_θ[n, q] += 1
         end
@@ -346,13 +357,13 @@ end
 """
 function sample_α_diag!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     πα_diag_a::Float64, πα_diag_b::Float64, iter::Int,
-    config::GPCMMCMCConfig) where {T<:LogTargetDensityMGPCMManGrad}
+    config::GPCMMCMCConfig, rng = Random.default_rng()) where {T<:LogTargetDensityMGPCMManGrad}
     Q = length(state.α_diag)
 
     for q in 1:Q
         # Propose on log scale
         log_α_old = log(state.α_diag[q])
-        log_α_new = log_α_old + randn() * mh_state.σ_α_diag[q]
+        log_α_new = log_α_old + randn(rng) * mh_state.σ_α_diag[q]
         α_new = exp(log_α_new)
         α_old = state.α_diag[q]
 
@@ -369,7 +380,7 @@ function sample_α_diag!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
         log_α_mh = log_ratio + log_jacobian
 
         # Accept or reject
-        if log(rand()) < log_α_mh
+        if log(rand(rng)) < log_α_mh
             mh_state.n_accept_α_diag[q] += 1
             # state already updated
         else
@@ -390,7 +401,7 @@ end
 """
 function sample_α_offdiag!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     πα_diag_a::Float64, πα_diag_b::Float64, iter::Int,
-    config::GPCMMCMCConfig) where {T<:LogTargetDensityMGPCMManGrad}
+    config::GPCMMCMCConfig, rng = Random.default_rng()) where {T<:LogTargetDensityMGPCMManGrad}
     E_offdiag = length(state.α_offdiag)
 
     for i in 1:E_offdiag
@@ -401,7 +412,7 @@ function sample_α_offdiag!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHStat
 
         # Propose new value
         α_old = state.α_offdiag[i]
-        α_new = α_old + randn() * mh_state.σ_α_offdiag[i]
+        α_new = α_old + randn(rng) * mh_state.σ_α_offdiag[i]
         γ_val = state.γ[i]
 
         # Save old α matrix and update
@@ -415,7 +426,7 @@ function sample_α_offdiag!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHStat
             α_matrix_old, α_matrix_new)
 
         # Accept or reject
-        if log(rand()) < log_α_mh
+        if log(rand(rng)) < log_α_mh
             mh_state.n_accept_α_offdiag[i] += 1
             # state already updated
         else
@@ -438,7 +449,7 @@ end
 """
 function sample_γ!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
     πα_diag_a::Float64, πα_diag_b::Float64, iter::Int,
-    config::GPCMMCMCConfig) where {T<:LogTargetDensityMGPCMManGrad}
+    config::GPCMMCMCConfig, rng = Random.default_rng()) where {T<:LogTargetDensityMGPCMManGrad}
     E_offdiag = length(state.γ)
 
     for i in 1:E_offdiag
@@ -448,7 +459,7 @@ function sample_γ!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
         if γ_old == 0
             # Propose γ[i] = 1 and α_offdiag[i] from prior Normal(0, 1)
             γ_new = 1
-            α_new = randn()
+            α_new = randn(rng)
 
             # Proposal ratio: q(0→1) / q(1→0) = pdf(Normal(0,1), α_new) / 1
             log_proposal_ratio = -logpdf(Normal(0, 1), α_new)
@@ -474,7 +485,7 @@ function sample_γ!(state::GPCMState, ℓπ::T, mh_state::AdaptiveMHState,
         log_α_mh = log_ratio + log_proposal_ratio
 
         # Accept or reject
-        if log(rand()) < log_α_mh
+        if log(rand(rng)) < log_α_mh
             mh_state.n_accept_γ[i] += 1
             # state already updated
         else
@@ -510,6 +521,7 @@ Run custom MCMC sampler for the Generalized Partial Credit Model.
 - `MCMCChains.Chains`: Posterior samples
 """
 function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int;
+    rng = Random.default_rng(),
     n_samples::Int=10_000,
     n_warmup::Int=5_000,
     variable_selection::Bool=false,
@@ -525,11 +537,11 @@ function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int;
         verbose=verbose
     )
 
-    return gpcm_mcmc(X, M, Q, config; init=init)
+    return gpcm_mcmc(X, M, Q, config; init=init, rng)
 end
 
 function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int, config::GPCMMCMCConfig;
-    init::Union{Nothing,GPCMState}=nothing)
+    init::Union{Nothing,GPCMState}=nothing, rng = Random.default_rng())
 
     N, K = size(X)
 
@@ -546,11 +558,11 @@ function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int, config::GPCMMCMCConfig;
 
     # Initialize state
     state = if isnothing(init)
-        β = randn(K, M - 1)
-        θ = randn(N, Q)
-        α_diag = rand(InverseGamma(πα_diag_a, πα_diag_b), Q)
-        γ = config.variable_selection ? rand(0:1, E_offdiag) : ones(Int, E_offdiag)
-        α_offdiag = γ .* randn(E_offdiag)
+        β = randn(rng, K, M - 1)
+        θ = randn(rng, N, Q)
+        α_diag = rand(rng, InverseGamma(πα_diag_a, πα_diag_b), Q)
+        γ = config.variable_selection ? rand(rng, 0:1, E_offdiag) : ones(Int, E_offdiag)
+        α_offdiag = γ .* randn(rng, E_offdiag)
         b = zeros(K, M)
         α = zeros(K, Q)
         exp_b = zeros(K, M)
@@ -605,13 +617,13 @@ function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int, config::GPCMMCMCConfig;
     start_time = Dates.now()
     for iter in 1:n_total
         # Sample each parameter block
-        sample_β!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config)
-        sample_θ!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config)
-        sample_α_diag!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config)
-        sample_α_offdiag!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config)
+        sample_β!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config, rng)
+        sample_θ!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config, rng)
+        sample_α_diag!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config, rng)
+        sample_α_offdiag!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config, rng)
 
         if config.variable_selection
-            sample_γ!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config)
+            sample_γ!(state, ℓπ, mh_state, πα_diag_a, πα_diag_b, iter, config, rng)
         end
 
         # Store samples (after warmup, respecting thinning)
@@ -635,8 +647,8 @@ function gpcm_mcmc(X::Matrix{Int}, M::Int, Q::Int, config::GPCMMCMCConfig;
     stop_time = Dates.now()
 
     # Create parameter names
-    names_β = ["β[$k,$m]" for k in 1:K for m in 1:(M-1)]
-    names_θ = ["θ[$n,$q]" for n in 1:N for q in 1:Q]
+    names_β = ["β[$k,$m]" for m in 1:(M-1) for k in 1:K]
+    names_θ = ["θ[$n,$q]" for q in 1:Q for n in 1:N]
     names_α_diag = ["α_diag[$q]" for q in 1:Q]
     names_α_offdiag = ["α_offdiag[$i]" for i in 1:E_offdiag]
 

@@ -19,6 +19,7 @@ function bas_lm2(y, X)
             y = $(y)
         )
         fit <- do_BAS(the_data, 1.0)
+        stopifnot(nrow(fit$models) == 2^ncol(the_data$X))
         fit_BAS_R <- fit[-1]
         cf <- coef(fit$obj)
         sds <- cf$postsd
