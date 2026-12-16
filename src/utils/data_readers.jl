@@ -14,9 +14,13 @@ end
 
 function load_healthcare_data_cleaned()
     data_health = load_healthcare_data()
-    cols = 9:(size(data_health, 2) - 2)
-    rows = findall(row -> !any(ismissing, view(row, cols)), eachrow(data_health))
-    data_health_mat = Matrix{Int}(data_health[rows, cols]) .- 1
+    # Keep the OMS-HC items in the order used for the factor loadings.
+    items = [:OA1, :OA12, :OA13, :OA14, :OA18, :OA20, :OS3, :OS8, :OS9, :OS17, :OS19, :OD4, :OD6, :OD7, :OD10]
+    scores = DataFrames.dropmissing(data_health[:, items])
+    for item in (:OS3, :OS8, :OS9, :OD10, :OS19)
+        scores[!, item] = 6 .- scores[!, item]
+    end
+    data_health_mat = Matrix{Int}(scores) .- 1
 
     return (
         dataset = data_health_mat,

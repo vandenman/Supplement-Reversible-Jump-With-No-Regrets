@@ -3,9 +3,9 @@
 make_objfilename(root, datasetname, basename, ext = "jld2") = joinpath(root, "$(datasetname)_$(basename).$(ext)")
 make_figfilename(root, datasetname, basename, ext = "pdf")  = joinpath(root, "$(datasetname)_$(basename).$(ext)")
 
-function save_figures(file_name_methods)
+function save_figures(file_name_methods; overwrite = false)
     for (file_name, fig) in file_name_methods
-        if !isfile(file_name)
+        if overwrite || !isfile(file_name)
             log_message("Saving figure to $(file_name)")
             Makie.save(file_name, fig)
         else

@@ -75,20 +75,20 @@ function b2β!(β, b)
     return β
 end
 
-function simulate_gpcm(N, K, M, Q, α_diag0=nothing, γ0=nothing)
+function simulate_gpcm(N, K, M, Q, α_diag0=nothing, γ0=nothing; rng = Random.default_rng())
 
     # TODO: this function (and the rest of the code)
     # should probably just use Int8?
 
-    β = rand(filldist(Normal(), K, M - 1))
-    θ = rand(filldist(Normal(), N, Q))
+    β = rand(rng, filldist(Normal(), K, M - 1))
+    θ = rand(rng, filldist(Normal(), N, Q))
 
     E_all = K * Q - (Q * (Q - 1) ÷ 2) # all elements of Λ
     E_diag = Q                         # diagonal elements of Λ
     E_offdiag = E_all - E_diag            # off-diagonal elements of Λ
 
     if isnothing(γ0)
-        γ = rand(Distributions.Bernoulli(0.5), E_offdiag)
+        γ = rand(rng, Distributions.Bernoulli(0.5), E_offdiag)
     else
         length(γ0) == E_offdiag || throw(ArgumentError("γ0 must be of length $E_offdiag but had length $(length(γ0))"))
         γ = Bool.(γ0)
@@ -99,14 +99,14 @@ function simulate_gpcm(N, K, M, Q, α_diag0=nothing, γ0=nothing)
         v = 1 / 3
         ig_a = abs2(m) / v + 2
         ig_b = m * (ig_a - 1)
-        α_diag = rand(InverseGamma(ig_a, ig_b), E_diag)
+        α_diag = rand(rng, InverseGamma(ig_a, ig_b), E_diag)
     else
         length(α_diag0) == E_diag || throw(ArgumentError("α_diag0 must be of length $E_diag but had length $(length(α_diag0))"))
         α_diag = α_diag0
     end
 
     sᵧ = Int(sum(γ))
-    α_offdiag = rand(SpikeAndSlabPrior(Int.(γ), filldist(Normal(), sᵧ)))
+    α_offdiag = rand(rng, SpikeAndSlabPrior(Int.(γ), filldist(Normal(), sᵧ)))
 
     α = Λ_from_diag_and_offdiag(α_diag, α_offdiag)
 
@@ -122,7 +122,7 @@ function simulate_gpcm(N, K, M, Q, α_diag0=nothing, γ0=nothing)
         log_den = LogExpFunctions.logsumexp(lognumerators)
         probs .= exp.(lognumerators .- log_den)
 
-        X[n, k] = rand(Distributions.Categorical(probs)) - 1
+        X[n, k] = rand(rng, Distributions.Categorical(probs)) - 1
     end
 
     γ_mat = Λ_from_diag_and_offdiag(ones(Int, Q), γ)

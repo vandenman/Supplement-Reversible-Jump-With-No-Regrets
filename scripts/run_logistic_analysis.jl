@@ -1,3 +1,4 @@
+using StableRNGs: StableRNG
 import DataFrames as DF
 import MixedModels as MM
 import GLM
@@ -5,6 +6,7 @@ import JLD2
 import MCMCDiagnosticTools
 using Distributions
 
+include(joinpath(@__DIR__, "..", "src", "utils", "output_paths.jl"))
 include(joinpath(@__DIR__, "..", "src", "logistic", "mcmc_functions.jl"))
 include(joinpath(@__DIR__, "..", "src", "logistic", "output_functions.jl"))
 include(joinpath(@__DIR__, "..", "src", "utils", "data_readers.jl"))
@@ -13,8 +15,8 @@ supplement_root = normpath(joinpath(@__DIR__, ".."))
 workspace_root = normpath(joinpath(supplement_root, ".."))
 
 fits_dir = joinpath(supplement_root, "cache", "logistic")
-supplement_figures_dir = joinpath(supplement_root, "figures")
-supplement_tables_dir = joinpath(supplement_root, "tables")
+supplement_figures_dir = manuscript_output_dir("figures")
+supplement_tables_dir = manuscript_output_dir("tables")
 
 for dir in (fits_dir, supplement_figures_dir, supplement_tables_dir)
 	isdir(dir) || mkpath(dir)
@@ -68,13 +70,13 @@ cd(supplement_root) do
 	X = design_mat
 	prior_σ = truncated(Cauchy(0, 2.5), 0, Inf)
 
-	bayes_fit_path = joinpath(fits_dir, "sleep_memory_recall_logreg_bayes.jld2")
+	bayes_fit_path = joinpath(fits_dir, "sleep_memory_recall_logreg_bayes_stable2028_julia$(VERSION).jld2")
 	chn_bayes = if ispath(bayes_fit_path)
 		JLD2.jldopen(bayes_fit_path, "r") do file
 			file["chn_bayes"]
 		end
 	else
-		chn = sample_logreg(y, X, Z_idx_list, prior_σ; no_samples = 50_000, variable_selection = true)
+		chn = sample_logreg(y, X, Z_idx_list, prior_σ; rng = StableRNG(2028), no_samples = 50_000, variable_selection = true)
 		JLD2.jldsave(bayes_fit_path, true; chn_bayes = chn)
 		chn
 	end

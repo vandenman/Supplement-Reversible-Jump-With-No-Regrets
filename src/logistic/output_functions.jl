@@ -29,7 +29,11 @@ function _latex_parameter_label(label::AbstractString)
 end
 
 function _write_latex_table(path::AbstractString, data; column_labels)
+    comments = isfile(path) ? open(path) do io
+        collect(Iterators.takewhile(line -> isempty(strip(line)) || startswith(line, "%"), eachline(io)))
+    end : String[]
     open(path, "w") do io
+        foreach(line -> println(io, line), comments)
         PrettyTables.pretty_table(
             io,
             data;
@@ -88,7 +92,7 @@ function write_sleep_memory_recall_table(path::AbstractString, summary)
     for i in eachindex(summary.param_names)
         label = get(rename_map, summary.param_names[i], summary.param_names[i])
         rows[i, :] = [
-            _latex_parameter_label(label),
+            PrettyTables.LatexCell(_latex_parameter_label(label)),
             i == 1 ? "." : Printf.@sprintf("%.4f", summary.p_incl[i]),
             Printf.@sprintf("%.4f", summary.est[i]),
             Printf.@sprintf("%.4f", summary.sd[i]),
@@ -101,10 +105,10 @@ function write_sleep_memory_recall_table(path::AbstractString, summary)
         rows[order, :];
         column_labels = [
             "Parameter",
-            raw"$p(\gamma\mid\bm{y},\bm{X})$",
-            raw"$\mathbb{E}(\bm{\beta}\mid\bm{y},\bm{X})$",
-            raw"$\mathrm{SD}(\bm{\beta}\mid\bm{y},\bm{X})$",
-            raw"$\mathrm{ESS}/\mathrm{second}$",
+            PrettyTables.latex_cell"$p(\gamma\mid\bm{y},\bm{X})$",
+            PrettyTables.latex_cell"$\mathbb{E}(\bm{\beta}\mid\bm{y},\bm{X})$",
+            PrettyTables.latex_cell"$\mathrm{SD}(\bm{\beta}\mid\bm{y},\bm{X})$",
+            PrettyTables.latex_cell"$\mathrm{ESS}/\mathrm{second}$",
         ],
     )
 end

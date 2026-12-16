@@ -67,21 +67,21 @@ Base.@kwdef struct JZSInitialParameters
 end
 
 
-function JZS_initial_to_JZS_parameters(m, initial::JZSInitialParameters, prior_μ, prior_σ, prior_g, prior_β, prior_γ)
+function JZS_initial_to_JZS_parameters(m, initial::JZSInitialParameters, prior_μ, prior_σ, prior_g, prior_β, prior_γ; rng = Random.default_rng())
 
-    μ = isnothing(initial.μ) ? rand(prior_μ)      : initial.μ
-    σ = isnothing(initial.σ) ? rand(prior_σ)      : initial.σ
-    g = isnothing(initial.g) ? rand(prior_g)      : initial.g
+    μ = isnothing(initial.μ) ? rand(rng, prior_μ)      : initial.μ
+    σ = isnothing(initial.σ) ? rand(rng, prior_σ)      : initial.σ
+    g = isnothing(initial.g) ? rand(rng, prior_g)      : initial.g
     γ = if isnothing(initial.γ)
         if m.proposal_beta isa BetaAdaptiveRWNormalProposal
             ones(Int, length(prior_γ))
         else
-            rand(prior_γ)
+            rand(rng, prior_γ)
         end
     else
         initial.γ
     end
-    β = isnothing(initial.β) ? rand(prior_β) .* γ : initial.β
+    β = isnothing(initial.β) ? rand(rng, prior_β) .* γ : initial.β
 
     return JZSParameters(μ, σ, g, β, γ)
     # return JZSParameters([μ, σ, g], β, γ)
@@ -113,23 +113,24 @@ function LinearModelSuffStats(y::AbstractVector, X::AbstractMatrix)
     SXy = vec(StatsBase.cov(X, y, corrected = false))
     LinearModelSuffStats(n, ȳ, Syy, Sxx, chol_Sxx_full, SXy)
 end
-struct AncillaryData{D<:LinearModelData, H, C}
+struct AncillaryData{D<:LinearModelData, H, C, R}
     data::D
     suffstats::LinearModelSuffStats
     hyperparameters::H
     cache::C
+    rng::R
 end
-function AncillaryData(data::LinearModelData, hyperparameters, cache)
+function AncillaryData(data::LinearModelData, hyperparameters, cache; rng = Random.default_rng())
     suffstats = LinearModelSuffStats(data)
-    AncillaryData(data, suffstats, hyperparameters, cache)
+    AncillaryData(data, suffstats, hyperparameters, cache, rng)
 end
-function AncillaryData(data::LinearModelData, hyperparameters = ())
+function AncillaryData(data::LinearModelData, hyperparameters = (); rng = Random.default_rng())
     cache = (;
         chol_XtX_over_n = Dict{Vector{Int}, LinearAlgebra.LowerTriangular{Float64, Matrix{Float64}}}(),
         z   = similar(data.y, size(data.X, 2)),
         zpp = similar(data.y, size(data.X, 2), size(data.X, 2))
     )
-    AncillaryData(data, hyperparameters, cache)
+    AncillaryData(data, hyperparameters, cache; rng)
 end
 AncillaryData(y::AbstractVector, X::AbstractMatrix) = AncillaryData(LinearModelData(X, y))
 
@@ -436,7 +437,7 @@ struct GammaBasProposal{T} <: AbstractGammaProposal where {T <: Distributions.Ca
     d::T
 end
 function rand_gamma!(proposal::JZSParameters, d::GammaBasProposal, parameters::JZSParameters, i::Integer, ancillary::AncillaryData)
-    Distributions.rand!(d.d, proposal.γ)
+    Distributions.rand!(ancillary.rng, d.d, proposal.γ)
     return proposal.γ
 end
 function logpdf_gamma(d::GammaBasProposal, proposal::JZSParameters, parameters::JZSParameters, i::Integer, ancillary::AncillaryData)
@@ -462,7 +463,7 @@ end
 function rand_gamma!(proposal::JZSParameters, d::GammaAddDeleteProposal, parameters::JZSParameters, i::Integer, ancillary::AncillaryData)
 
     γₜ = parameters.γ
-    newvalue = rand() <= d.p_add ? one(eltype(γₜ)) : zero(eltype(γₜ))
+    newvalue = rand(ancillary.rng) <= d.p_add ? one(eltype(γₜ)) : zero(eltype(γₜ))
 
     # which indices (TRUE/ FALSE) can become the new value?
     gamma_lgl = γₜ .== (1 - newvalue)
@@ -477,7 +478,7 @@ function rand_gamma!(proposal::JZSParameters, d::GammaAddDeleteProposal, paramet
     which_gamma_lgl = findall(gamma_lgl)
 
     # sample one uniformly at random
-    new_gamma_idx = rand(which_gamma_lgl)
+    new_gamma_idx = rand(ancillary.rng, which_gamma_lgl)
 
     proposal.γ[new_gamma_idx] = newvalue
 
@@ -513,15 +514,15 @@ function rand_gamma!(proposal::JZSParameters, d::GammaAddDeleteSwapProposal, par
     γₜ = parameters.γ
     p_add, p_swap = d.p_add, d.p_swap
     sum_gamma = sum(γₜ)
-    if iszero(sum_gamma) || sum_gamma == length(γₜ) || rand() <= (1 - p_swap)  # add/ delete move
+    if iszero(sum_gamma) || sum_gamma == length(γₜ) || rand(ancillary.rng) <= (1 - p_swap)  # add/ delete move
         return rand_gamma!(proposal, GammaAddDeleteProposal(p_add), parameters, i, ancillary)
     end
 
     gamma_1 = findall(isone, γₜ)
     gamma_0 = findall(iszero, γₜ)
 
-    gamma_idx_1_to_0 = rand(gamma_1)
-    gamma_idx_0_to_1 = rand(gamma_0)
+    gamma_idx_1_to_0 = rand(ancillary.rng, gamma_1)
+    gamma_idx_0_to_1 = rand(ancillary.rng, gamma_0)
 
     γₚ = proposal.γ
     γₚ[gamma_idx_1_to_0] = 0
@@ -618,7 +619,7 @@ function rand_beta!(proposal::JZSParameters, d::AbstractUvBetaRWNormalProposal, 
     rand_beta_idx!(proposal, d, parameters, idx, ancillary)
 end
 function rand_beta_idx!(proposal::JZSParameters, d::AbstractUvBetaRWNormalProposal, parameters::JZSParameters, idx::Integer, ancillary::AncillaryData)
-    proposal.β[idx] = isone(proposal.γ[idx]) ? rand(to_dist(d, parameters.β, idx)) : zero(eltype(proposal.β))
+    proposal.β[idx] = isone(proposal.γ[idx]) ? rand(ancillary.rng, to_dist(d, parameters.β, idx)) : zero(eltype(proposal.β))
     return proposal.β
 end
 function rand_beta_idx!(proposal::JZSParameters, d::AbstractUvBetaRWNormalProposal, parameters::JZSParameters, idx::Vector{<:Integer}, ancillary::AncillaryData)
@@ -643,7 +644,7 @@ function rand_beta!(proposal::JZSParameters, d::AbstractMvBetaRWNormalProposal, 
     idx = findall(parameters.γ .!= proposal.γ) # TODO: always allocates!
     # dist = to_dist(d, proposal, parameters, ancillary)
     # @show idx, dist
-    Distributions.rand!(to_dist(d, proposal, parameters, ancillary, true), view(βₚ, idx))
+    Distributions.rand!(ancillary.rng, to_dist(d, proposal, parameters, ancillary, true), view(βₚ, idx))
     return βₚ
 end
 function logpdf_beta(d::AbstractMvBetaRWNormalProposal, proposal::JZSParameters, parameters::JZSParameters, ancillary::AncillaryData)
@@ -866,7 +867,7 @@ function rand_beta!(proposal::JZSParameters, d::AbstractMvBetaRWNormalProposal, 
 
     if sum(parameters.γ) < sum(proposal.γ)
         # Infiltrator.@infiltrate
-        u = rand(dist)
+        u = rand(ancillary.rng, dist)
         βₚ[idxₚ] = transformation * [βₜ[idxₜ]; u]
 
         # transformation \ βₚ[idxₚ] ≈ [βₜ[idxₜ]; u]
@@ -1881,7 +1882,7 @@ function rand_ssvs!(
 
                 log_acceptance = log_likelihood_ratio + log_prior_ratio + log_proposal_ratio
 
-                if log_acceptance > zero(log_acceptance) || log(rand()) <= log_acceptance
+                if log_acceptance > zero(log_acceptance) || log(rand(ancillary.rng)) <= log_acceptance
                     # could be optimized because only a few entries are updated for most proposals?
                     copyto!(parameters.γ, proposal.γ)
                     copyto!(parameters.β, proposal.β)
@@ -1927,7 +1928,7 @@ function rand_ssvs!(
 
             # rand_fc_β!(proposal, ancillary, m)
             dβ = get_fc_β(parameters, ancillary, m)
-            Distributions.rand!(dβ, parameters.β)
+            Distributions.rand!(ancillary.rng, dβ, parameters.β)
             copyto!(proposal.β, parameters.β)
 
             # Distributions.rand!(dβ, proposal.β)
@@ -1976,7 +1977,7 @@ function rand_ssvs!(
 
                     log_acceptance = loglikelihood_ratio + logprior_ratio - logproposal_ratio
 
-                    if log_acceptance > zero(log_acceptance) || log(rand()) <= log_acceptance
+                    if log_acceptance > zero(log_acceptance) || log(rand(ancillary.rng)) <= log_acceptance
                         # could be optimized because only a few entries are updated for most proposals?
                         copyto!(parameters.β, proposal.β)
                     else
@@ -2050,7 +2051,7 @@ function rand_ssvs!(
         log_γᵢ_is_zero = dprior_beta_suffstats(parameters, ancillary, m, true)
 
         prob_1 = clamp(exp(-LogExpFunctions.log1pexp(log_γᵢ_is_zero - log_γᵢ_is_one)), 0, 1)
-        γₜ[i] = rand(Distributions.Bernoulli(prob_1))
+        γₜ[i] = rand(ancillary.rng, Distributions.Bernoulli(prob_1))
         # if it > 1000
         #     @show parameters.β[i], prob_1, γₜ[i]
         # end
@@ -2314,10 +2315,10 @@ for name in (:μ, :σ², :g, :β)
     f3 = Symbol("rand_fc_", string(name), "!")
 
     @eval $f1(rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = rand(rng,                         $f2(     parameters, ancillary, m))
-    @eval $f1(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = $f1(Random.default_rng(),                  parameters, ancillary, m)
+    @eval $f1(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = $f1(ancillary.rng,                  parameters, ancillary, m)
     if name !== :β
         @eval $f3(rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = parameters.$name = $f1(           rng, parameters, ancillary, m)
-        @eval $f3(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = $f3(Random.default_rng(),              parameters, ancillary, m)
+        @eval $f3(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = $f3(ancillary.rng,              parameters, ancillary, m)
     end
     # @eval $f3(rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = Accessors.@reset parameters.$name = $f1(rng, parameters, ancillary, m)
     # @eval $f3(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = $f3(Random.default_rng(),                  parameters, ancillary, m)
@@ -2326,13 +2327,13 @@ end
 
 # TODO: rand_fc_β! should call rand! instead of reset?
 rand_fc_β!(rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = Distributions.rand!(rng,         get_fc_β(parameters, ancillary, m), parameters.β)
-rand_fc_β!(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_β!(Random.default_rng(),          parameters, ancillary, m)
+rand_fc_β!(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_β!(ancillary.rng,          parameters, ancillary, m)
 
 
 rand_fc_σ( rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = sqrt(rand_fc_σ²(                          rng, parameters, ancillary, m))
-rand_fc_σ(                          parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_σ(Random.default_rng(),                parameters, ancillary, m)
+rand_fc_σ(                          parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_σ(ancillary.rng,                parameters, ancillary, m)
 rand_fc_σ!(rng::Random.AbstractRNG, parameters, ancillary::AncillaryData, m::AbstractBVS) = parameters.σ = rand_fc_σ(rng, parameters, ancillary, m)
-rand_fc_σ!(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_σ!(Random.default_rng(),               parameters, ancillary, m)
+rand_fc_σ!(                         parameters, ancillary::AncillaryData, m::AbstractBVS) = rand_fc_σ!(ancillary.rng,               parameters, ancillary, m)
 
 # parameters
 # println((parameters.μ, parameters.σ))
@@ -2351,6 +2352,9 @@ function mysampler(
     # proposal_gamma::AbstractGammaProposal = GammaDeterministicProposal();
     niter::Integer                        = 1000,
     nburn::Integer                        = div(niter, 10),
+    draw_times                            = nothing,
+    started_ns                            = time_ns(),
+    rng::Random.AbstractRNG               = Random.default_rng(),
     nchains::Integer                      = 1,
     # hyperparameters                       = (rscale_sq = 1, full_conditional = false),
     initial_values::JZSInitialParameters  = JZSInitialParameters(),
@@ -2390,10 +2394,10 @@ function mysampler(
     for chain in 1:nchains
 
         # Infiltrator.@infiltrate
-        parameters = JZS_initial_to_JZS_parameters(m, initial_values, intercept_prior, sigma_prior, g_prior, beta_prior, gamma_prior)
+        parameters = JZS_initial_to_JZS_parameters(m, initial_values, intercept_prior, sigma_prior, g_prior, beta_prior, gamma_prior; rng)
         proposal   = JZSParameters(parameters.μ, parameters.σ, parameters.g, copy(parameters.β), copy(parameters.γ))
 
-        ancillary = AncillaryData(lmd, parameters)
+        ancillary = AncillaryData(lmd, parameters; rng)
 
         if m isa SSVS
             for i in eachindex(parameters.γ)
@@ -2408,9 +2412,9 @@ function mysampler(
 
             if prior_only
 
-                parameters.μ = rand(intercept_prior)
-                parameters.g = rand(g_prior)
-                parameters.σ = rand(sigma_prior)
+                parameters.μ = rand(rng, intercept_prior)
+                parameters.g = rand(rng, g_prior)
+                parameters.σ = rand(rng, sigma_prior)
 
             else
 
@@ -2428,6 +2432,9 @@ function mysampler(
                 sigma_samples[    it2, 1, chain] = parameters.σ
                 g_samples[        it2, 1, chain] = parameters.g
                 gamma_samples[    it2, :, chain] = parameters.γ
+                if draw_times !== nothing
+                    draw_times[it2, chain] = (time_ns() - started_ns) / 1e9
+                end
                 it2 += 1
                 currently_warmup = false
 
